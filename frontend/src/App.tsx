@@ -4,6 +4,7 @@ import { api, ApiError } from "./api";
 import { Login } from "./pages/Login";
 import { Student } from "./pages/Student";
 import { Admin } from "./pages/Admin";
+import { PasswordModal } from "./modals/PasswordModal";
 import type { Me } from "./types";
 
 type Session = { state: "checking" } | { state: "out" } | { state: "in"; me: Me };
@@ -13,6 +14,7 @@ type Session = { state: "checking" } | { state: "out" } | { state: "in"; me: Me 
  *  and nothing in the page can tell without asking. */
 export function App() {
   const [session, setSession] = useState<Session>({ state: "checking" });
+  const [changingPassword, setChangingPassword] = useState(false);
   const navigate = useNavigate();
 
   useEffect(() => {
@@ -46,7 +48,20 @@ export function App() {
   const me = session.state === "in" ? session.me : null;
   const home = me ? (me.role === "admin" ? "/admin" : "/student") : "/login";
 
+  const mustChange = !!me?.mustChangePassword;
+
   return (
+    <>
+      {me && (mustChange || changingPassword) ? (
+        <PasswordModal
+          required={mustChange}
+          onClose={() => setChangingPassword(false)}
+          onDone={() => {
+            setChangingPassword(false);
+            setSession({ state: "in", me: { ...me, mustChangePassword: false } });
+          }}
+        />
+      ) : null}
     <Routes>
       <Route
         path="/login"
@@ -56,7 +71,7 @@ export function App() {
         path="/student"
         element={
           me ? (
-            me.role === "student" ? <Student me={me} onLogout={logout} /> : <Navigate to="/admin" replace />
+            me.role === "student" ? <Student me={me} onLogout={logout} onChangePassword={() => setChangingPassword(true)} /> : <Navigate to="/admin" replace />
           ) : (
             <Navigate to="/login" replace />
           )
@@ -66,7 +81,7 @@ export function App() {
         path="/admin"
         element={
           me ? (
-            me.role === "admin" ? <Admin me={me} onLogout={logout} /> : <Navigate to="/student" replace />
+            me.role === "admin" ? <Admin me={me} onLogout={logout} onChangePassword={() => setChangingPassword(true)} /> : <Navigate to="/student" replace />
           ) : (
             <Navigate to="/login" replace />
           )
@@ -74,5 +89,6 @@ export function App() {
       />
       <Route path="*" element={<Navigate to={home} replace />} />
     </Routes>
+    </>
   );
 }

@@ -37,9 +37,10 @@ const CRITERION_LABEL: Record<string, string> = {
 interface Props {
   me: Me;
   onLogout: () => void;
+  onChangePassword: () => void;
 }
 
-export function Student({ me, onLogout }: Props) {
+export function Student({ me, onLogout, onChangePassword }: Props) {
   const [room, setRoom] = useState<Room | null>(null);
   const [round, setRound] = useState<StudentRound | null>(null);
   const [priorities, setPriorities] = useState<Priority[]>([]);
@@ -104,7 +105,29 @@ export function Student({ me, onLogout }: Props) {
     void load();
   }, [load]);
 
+  // Offers and roommate requests arrive while the page is open and nothing
+  // pushes them, so look again every minute while the tab is visible.
+  useEffect(() => {
+    const timer = window.setInterval(() => {
+      if (document.visibilityState === "visible") void load();
+    }, 60_000);
+    return () => window.clearInterval(timer);
+  }, [load]);
+
   const liveProposal = proposals.some((p) => LIVE.has(shownStatus(p, now)));
+
+  // A badge in the tab title for things waiting on this student.
+  const waiting =
+    roommate.incoming.length +
+    proposals.filter(
+      (p) =>
+        p.status === "proposed" &&
+        Date.parse(p.expiresAt) > now &&
+        p.members.some((m) => m.rollNo === me.rollNo && m.approval === "pending"),
+    ).length;
+  useEffect(() => {
+    document.title = waiting ? `(${waiting}) Hostel Swap` : "Hostel Swap";
+  }, [waiting]);
 
   async function toggleEnrolment() {
     if (!round) return;
@@ -142,7 +165,7 @@ export function Student({ me, onLogout }: Props) {
 
   if (loading) {
     return (
-      <AppShell me={me} width="student" subtitle="Student" onLogout={onLogout}>
+      <AppShell me={me} width="student" subtitle="Student" onLogout={onLogout} onChangePassword={onChangePassword}>
         <p className="loading">Loading your round…</p>
       </AppShell>
     );
@@ -151,7 +174,7 @@ export function Student({ me, onLogout }: Props) {
   const open = round?.status === "open";
 
   return (
-    <AppShell me={me} width="student" subtitle="Student" onLogout={onLogout}>
+    <AppShell me={me} width="student" subtitle="Student" onLogout={onLogout} onChangePassword={onChangePassword}>
       {error ? <Card><p className="err" style={{ marginTop: 0 }}>{error}</p></Card> : null}
 
       {roommate.incoming.length > 0 ? (
@@ -184,7 +207,12 @@ export function Student({ me, onLogout }: Props) {
         </Card>
       ) : null}
 
-      <Card title="Your room">
+      <Card title="Your profile">
+        <div className="stats" style={{ marginBottom: room ? 12 : 0 }}>
+          <Stat label="Name" value={me.name} />
+          <Stat label="Roll number" value={me.rollNo} />
+          {room ? <Stat label="Hostel" value={room.hostelName} /> : null}
+        </div>
         {room ? (
           <div className="stats" style={{ marginBottom: 0 }}>
             <Stat label="Room" value={room.room} note={`Bed ${room.bed}`} />
@@ -192,9 +220,16 @@ export function Student({ me, onLogout }: Props) {
             <Stat label="Side" value={room.direction} />
             <Stat label="Room type" value={room.roomType} />
             <Stat label="Washroom" value={room.washroomType} />
+            <Stat
+              label={room.roommates.length === 1 ? "Roommate" : "Roommates"}
+              value={room.roommates.length ? room.roommates.map((r) => r.name).join(", ") : "None"}
+            />
           </div>
         ) : (
-          <Empty>No room is on file for you yet, so you cannot take part in a swap.</Empty>
+          <Empty>
+            No room is on file for you yet, so you cannot take part in a swap. If you live in
+            a hostel, ask the hostel office to add your allocation, then refresh this page.
+          </Empty>
         )}
       </Card>
 

@@ -52,6 +52,8 @@ export const api = {
     post<Me>("/api/auth/login", { identifier, password }),
   logout: () => post<{ ok: boolean }>("/api/auth/logout"),
   me: () => request<Me>("/api/auth/me"),
+  changePassword: (currentPassword: string, newPassword: string) =>
+    post<{ ok: boolean }>("/api/auth/password", { currentPassword, newPassword }),
 
   student: {
     /** 404 here means "no room on file", which is a state the page shows
@@ -103,6 +105,10 @@ export const api = {
   },
 
   admin: {
+    resetPassword: (rollNo: string) =>
+      post<{ rollNo: string; name: string; temporaryPassword: string }>(
+        "/api/admin/students/reset-password", { rollNo },
+      ),
     hostels: () => request<{ hostels: Hostel[] }>("/api/admin/hostels").then((d) => d.hostels),
     round: (hostelId: string) =>
       request<{ round: AdminRound | null }>(`/api/admin/hostels/${hostelId}/round`)
