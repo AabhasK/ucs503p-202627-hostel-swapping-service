@@ -1,14 +1,16 @@
 """Web API for the swap matcher."""
 
 import logging
+import re
 import time
+from datetime import datetime, timezone
 from contextlib import asynccontextmanager
 from pathlib import Path
 from statistics import fmean
 
 import psycopg
 import psycopg_pool
-from fastapi import Cookie, Depends, FastAPI, HTTPException, Query, Request, Response
+from fastapi import BackgroundTasks, Cookie, Depends, FastAPI, HTTPException, Query, Request, Response
 from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
@@ -19,7 +21,7 @@ from .domain.feasibility import feasible_chains
 from .domain.kbest import k_best
 from .domain.ranking import Outcome
 from .domain.preferences import Criterion
-from . import auth, db, rounds
+from . import auth, db, mailer, rounds
 from .auth import CurrentUser
 from .demo_data import build_pool
 
@@ -155,6 +157,11 @@ def home():
 
 @app.get("/login")
 def login_page():
+    return page()
+
+
+@app.get("/reset-password")
+def reset_password_page():
     return page()
 
 
@@ -318,12 +325,10 @@ def login(body: LoginBody, request: Request, response: Response):
         raise HTTPException(status_code=401, detail="invalid credentials")
     auth.login_limiter.reset(key)
 
+    must_change = bool(student.get("must_change_password"))
     if auth.needs_rehash(student["password_hash"]):
         # Upgrade old hashes to the current cost while we hold the plaintext.
-        db.set_password(
-            connection, student["id"], auth.hash_password(body.password),
-            bool(student.get("must_change_password")),
-        )
+        db.set_password(connection, student["id"], auth.hash_password(body.password), must_change)
 
     token = auth.new_session_token()
     db.create_session(connection, token, student["id"], auth.session_expiry())
@@ -337,7 +342,9 @@ def login(body: LoginBody, request: Request, response: Response):
     )
     return {
         "role": student["role"], "name": student["name"], "rollNo": student["roll_no"],
-        "mustChangePassword": bool(student.get("must_change_password")),
+        "mustChangePassword": must_change,
+        "profileCompleted": bool(student.get("profile_completed", True))
+        or student["role"] != "student",
     }
 
 
@@ -363,6 +370,7 @@ def me(user: CurrentUser = Depends(auth.current_user)):
     return {
         "role": user.role, "name": user.name, "rollNo": user.roll_no,
         "mustChangePassword": user.must_change_password,
+        "profileCompleted": user.profile_completed or user.role != "student",
     }
 
 
@@ -405,6 +413,111 @@ def change_password(
     )
     auth.clear_session_cache()
     db.record_audit(connection, user.id, "password.change", user.roll_no)
+    return {"ok": True}
+
+
+class ProfileBody(BaseModel):
+    name: str = Field(min_length=2, max_length=100)
+    rollNo: str = Field(min_length=4, max_length=20, pattern=r"^[A-Za-z0-9]+$")
+    email: str = Field(max_length=254)
+
+
+_EMAIL = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+
+
+@app.get("/api/auth/profile")
+def get_profile(user: CurrentUser = Depends(auth.current_user)):
+    profile = db.fetch_profile(_connection(), user.id)
+    if profile is None:
+        raise HTTPException(status_code=404, detail="no such account")
+    return profile
+
+
+@app.put("/api/auth/profile")
+def save_profile(body: ProfileBody, user: CurrentUser = Depends(auth.current_user)):
+    """Confirm or correct name, roll number and email. Students must do this
+    once before anything else; it can be edited again later."""
+    email = body.email.strip().lower()
+    if not _EMAIL.match(email):
+        raise HTTPException(status_code=400, detail="Enter a valid email address.")
+    name = " ".join(body.name.split())
+    if len(name) < 2:
+        raise HTTPException(status_code=400, detail="Enter your full name.")
+    connection = _connection()
+    try:
+        db.update_profile(connection, user.id, name, body.rollNo.strip(), email)
+    except db.ProfileConflict as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    auth.clear_session_cache()
+    db.record_audit(connection, user.id, "profile.save", body.rollNo.strip())
+    return {"ok": True, "name": name, "rollNo": body.rollNo.strip(), "email": email}
+
+
+class ForgotBody(BaseModel):
+    email: str = Field(min_length=3, max_length=254)
+
+
+RESET_REPLY = {
+    "ok": True,
+    "message": "If an account uses that email, a reset link is on its way. It works for 30 minutes.",
+}
+
+
+def _send_reset_link(connection: str, student: dict, link_base: str) -> None:
+    token, token_hash = auth.new_reset_token()
+    db.create_password_reset(
+        connection, student["id"], token_hash,
+        datetime.now(timezone.utc) + auth.RESET_LIFETIME,
+    )
+    mailer.send(
+        student["email"],
+        "Reset your Hostel Swap password",
+        f"Hello {student['name']},\n\nUse this link to choose a new password. "
+        f"It works once, for 30 minutes:\n\n{link_base}/reset-password?token={token}\n\n"
+        "If you did not ask for this, ignore this email; your password has not changed.\n",
+    )
+
+
+@app.post("/api/auth/forgot-password")
+def forgot_password(body: ForgotBody, request: Request, background: BackgroundTasks):
+    """Always answers the same way, so it cannot be used to find out which
+    emails are registered. The mail is sent after the reply for the same
+    reason: a registered address must not answer more slowly."""
+    connection = _connection()
+    email = body.email.strip().lower()
+    host = request.client.host if request.client else "?"
+    key = f"reset|{host}"
+    if auth.reset_limiter.retry_after(key):
+        raise HTTPException(status_code=429, detail="Too many requests. Try again in a few minutes.")
+    auth.reset_limiter.record_failure(key)
+
+    student = db.fetch_student_by_email(connection, email) if _EMAIL.match(email) else None
+    if student is not None:
+        base = db._setting("APP_BASE_URL") or str(request.base_url)
+        background.add_task(_send_reset_link, connection, student, base.rstrip("/"))
+    return RESET_REPLY
+
+
+class ResetBody(BaseModel):
+    token: str = Field(min_length=10, max_length=200)
+    newPassword: str = Field(max_length=128)
+
+
+@app.post("/api/auth/reset-password")
+def reset_password(body: ResetBody):
+    connection = _connection()
+    try:
+        auth.check_new_password(body.newPassword)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    student_id = db.consume_password_reset(connection, auth.hash_reset_token(body.token))
+    if student_id is None:
+        raise HTTPException(
+            status_code=400, detail="This link has expired or was already used. Request a new one."
+        )
+    db.set_password(connection, student_id, auth.hash_password(body.newPassword), False)
+    auth.clear_session_cache()
+    db.record_audit(connection, student_id, "password.reset_by_email")
     return {"ok": True}
 
 

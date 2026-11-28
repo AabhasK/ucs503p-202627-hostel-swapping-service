@@ -15,7 +15,7 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / "code"))
 
 import psycopg  # noqa: E402
 
-from hostelswap.auth import hash_password  # noqa: E402
+from hostelswap.auth import DEFAULT_PASSWORD, hash_password  # noqa: E402
 from hostelswap.demo_data import PREFERENCES, ROOMS, STUDENTS  # noqa: E402
 
 HOSTEL_CODE = "A"
@@ -25,7 +25,7 @@ EPOCH = datetime(2026, 1, 1)
 # The first two students in the demo cohort also get a login, so the
 # student/admin flows have someone to sign in as beyond raw seed data.
 # One extra account (not in the swap pool) is the hostel admin.
-DEMO_PASSWORD = "swap1234"
+DEMO_PASSWORD = DEFAULT_PASSWORD
 ADMIN_ROLL = "admin001"
 ADMIN_NAME = "Hostel Warden"
 ADMIN_EMAIL = "warden@thapar.edu"

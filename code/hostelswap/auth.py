@@ -21,6 +21,8 @@ SESSION_LIFETIME = timedelta(days=7)
 _ITERATIONS = 600_000
 _LEGACY_ITERATIONS = 200_000
 MIN_PASSWORD_LENGTH = 8
+# Every account starts with this; it is for testing and students are told so.
+DEFAULT_PASSWORD = "swap1234"
 
 # Every authenticated request used to re-read the session row, so one
 # page load paid that round trip six or seven times over. The token is
@@ -121,6 +123,21 @@ class LoginLimiter:
 
 
 login_limiter = LoginLimiter()
+# Counts every reset request, not only failures: the answer is the same
+# whether or not the address is registered, so only volume can be limited.
+reset_limiter = LoginLimiter(max_failures=3, window=15 * 60)
+
+RESET_LIFETIME = timedelta(minutes=30)
+
+
+def new_reset_token() -> tuple[str, str]:
+    """(token for the link, hash to store)."""
+    token = secrets.token_urlsafe(32)
+    return token, hash_reset_token(token)
+
+
+def hash_reset_token(token: str) -> str:
+    return hashlib.sha256(token.encode()).hexdigest()
 
 
 @dataclass(frozen=True)
@@ -130,6 +147,7 @@ class CurrentUser:
     name: str
     role: str
     must_change_password: bool = False
+    profile_completed: bool = False
 
 
 def new_session_token() -> str:
@@ -167,6 +185,8 @@ def require_role(role: str):
             raise HTTPException(status_code=403, detail=f"{role} access required")
         if user.must_change_password:
             raise HTTPException(status_code=403, detail="password change required")
+        if user.role == "student" and not user.profile_completed:
+            raise HTTPException(status_code=403, detail="profile incomplete")
         return user
 
     return dependency

@@ -23,7 +23,7 @@ def sign_in_as(monkeypatch, role, must_change=False):
     configured(monkeypatch)
     monkeypatch.setattr(db, "fetch_session_user", lambda *_: {
         "id": "u1", "roll_no": "1", "name": "T", "role": role,
-        "must_change_password": must_change,
+        "must_change_password": must_change, "profile_completed": True,
     })
     client.cookies.set(auth.COOKIE_NAME, "tok")
 
@@ -168,3 +168,110 @@ def test_admin_can_reset_a_password(monkeypatch):
     assert len(temp) >= 12
     assert auth.verify_password(temp, saved["args"][2])
     assert saved["args"][3] is True
+
+
+def test_default_password_does_not_force_a_change(monkeypatch):
+    configured(monkeypatch)
+    monkeypatch.setattr(db, "fetch_student_credentials", lambda *_: {
+        "id": "s1", "role": "student", "name": "T", "roll_no": "1",
+        "password_hash": auth.hash_password(auth.DEFAULT_PASSWORD),
+        "must_change_password": False, "profile_completed": False,
+    })
+    monkeypatch.setattr(db, "create_session", lambda *_: None)
+    body = client.post(
+        "/api/auth/login", json={"identifier": "1", "password": auth.DEFAULT_PASSWORD}
+    ).json()
+    assert body["mustChangePassword"] is False
+    assert body["profileCompleted"] is False
+
+
+def test_student_blocked_until_profile_is_filled(monkeypatch):
+    sign_in_as(monkeypatch, "student")
+    monkeypatch.setattr(db, "fetch_session_user", lambda *_: {
+        "id": "u1", "roll_no": "1", "name": "T", "role": "student",
+        "must_change_password": False, "profile_completed": False,
+    })
+    auth.clear_session_cache()
+    assert client.get("/api/student/room").status_code == 403
+    assert client.get("/api/auth/me").json()["profileCompleted"] is False
+
+
+def test_profile_can_be_saved_and_normalises_input(monkeypatch):
+    sign_in_as(monkeypatch, "student")
+    saved = {}
+    monkeypatch.setattr(db, "update_profile", lambda *a: saved.update(args=a))
+    monkeypatch.setattr(db, "record_audit", lambda *a, **k: None)
+    response = client.put("/api/auth/profile", json={
+        "name": "  Asha   Rao ", "rollNo": "1024031234", "email": " Asha@Thapar.EDU "})
+    assert response.status_code == 200
+    assert saved["args"][2:] == ("Asha Rao", "1024031234", "asha@thapar.edu")
+
+
+def test_profile_rejects_bad_email_and_duplicates(monkeypatch):
+    sign_in_as(monkeypatch, "student")
+    monkeypatch.setattr(db, "record_audit", lambda *a, **k: None)
+    bad = client.put("/api/auth/profile", json={
+        "name": "Asha Rao", "rollNo": "1024031234", "email": "not-an-email"})
+    assert bad.status_code == 400
+
+    def clash(*_):
+        raise db.ProfileConflict("That roll number is already registered to another account.")
+
+    monkeypatch.setattr(db, "update_profile", clash)
+    dup = client.put("/api/auth/profile", json={
+        "name": "Asha Rao", "rollNo": "1024031234", "email": "a@b.co"})
+    assert dup.status_code == 409
+
+
+def test_forgot_password_answers_the_same_for_known_and_unknown_emails(monkeypatch):
+    configured(monkeypatch)
+    sent = []
+    monkeypatch.setattr(db, "create_password_reset", lambda *a: sent.append(a))
+    monkeypatch.setattr(db, "fetch_student_by_email", lambda _c, e: (
+        {"id": "s1", "name": "Asha", "email": e} if e == "known@x.co" else None))
+    monkeypatch.setattr("hostelswap.mailer.send", lambda *a: True)
+    monkeypatch.setattr(auth, "reset_limiter", auth.LoginLimiter(100))
+    known = client.post("/api/auth/forgot-password", json={"email": "Known@x.co"})
+    unknown = client.post("/api/auth/forgot-password", json={"email": "nobody@x.co"})
+    assert known.status_code == unknown.status_code == 200
+    assert known.json() == unknown.json()
+    assert len(sent) == 1
+
+
+def test_forgot_password_is_rate_limited(monkeypatch):
+    configured(monkeypatch)
+    monkeypatch.setattr(db, "fetch_student_by_email", lambda *_: None)
+    codes = [client.post("/api/auth/forgot-password", json={"email": "a@b.co"}).status_code
+             for _ in range(5)]
+    assert codes == [200, 200, 200, 429, 429]
+
+
+def test_reset_link_sets_a_new_password_once(monkeypatch):
+    configured(monkeypatch)
+    saved = {}
+    spent = {"n": 0}
+
+    def consume(_c, token_hash):
+        spent["n"] += 1
+        return "s1" if spent["n"] == 1 else None
+
+    monkeypatch.setattr(db, "consume_password_reset", consume)
+    monkeypatch.setattr(db, "set_password", lambda *a, **k: saved.update(args=a))
+    monkeypatch.setattr(db, "record_audit", lambda *a, **k: None)
+    body = {"token": "x" * 40, "newPassword": "a fresh password"}
+    assert client.post("/api/auth/reset-password", json=body).status_code == 200
+    assert auth.verify_password("a fresh password", saved["args"][2])
+    assert client.post("/api/auth/reset-password", json=body).status_code == 400
+
+
+def test_reset_rejects_a_weak_password_without_spending_the_link(monkeypatch):
+    configured(monkeypatch)
+    monkeypatch.setattr(db, "consume_password_reset", lambda *_: pytest.fail("spent"))
+    response = client.post("/api/auth/reset-password",
+                           json={"token": "x" * 40, "newPassword": "short"})
+    assert response.status_code == 400
+
+
+def test_reset_tokens_are_stored_hashed():
+    token, stored = auth.new_reset_token()
+    assert stored != token and stored == auth.hash_reset_token(token)

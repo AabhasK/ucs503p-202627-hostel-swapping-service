@@ -5,6 +5,7 @@ export interface Me {
   name: string;
   rollNo: string;
   mustChangePassword?: boolean;
+  profileCompleted?: boolean;
 }
 
 export interface Room {

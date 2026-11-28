@@ -311,3 +311,8 @@ tbody tr:last-child td { border-bottom: 0; }
 .inbox-item:first-of-type { border-top: 0; }
 .inbox-item .who { font-size: 14px; }
 .inbox-item .btn-row { margin-left: auto; }
+
+.link-btn {
+  background: none; border: 0; padding: 0; font: inherit; font-size: 13px;
+  color: var(--accent, #1d4ed8); cursor: pointer; text-decoration: underline;
+}
