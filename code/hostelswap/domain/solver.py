@@ -28,32 +28,29 @@ class Assignment:
         return len(self.slot_by_student)
 
 
-def _constrained_costs(
-    matrix: CostMatrix, forbidden: Iterable[Edge], required: Iterable[Edge]
-) -> np.ndarray:
-    costs = matrix.costs.copy()
-
-    for student_id, slot_id in forbidden:
-        costs[matrix.row_of(student_id), matrix.column_of(slot_id)] = INFEASIBLE
-
-    for student_id, slot_id in required:
-        row, column = matrix.row_of(student_id), matrix.column_of(slot_id)
-        keep = costs[row, column]
-        # Poison the rest of the row and column so the solver has no
-        # alternative. Avoids carving submatrices for Murty's.
-        costs[row, :] = INFEASIBLE
-        costs[:, column] = INFEASIBLE
-        costs[row, column] = keep
-
-    return costs
-
-
 def solve(
     matrix: CostMatrix,
     forbidden: Iterable[Edge] = (),
     required: Iterable[Edge] = (),
 ) -> Assignment:
-    costs = _constrained_costs(matrix, forbidden, required)
+    """Best assignment with some edges forbidden and some fixed.
+
+    A fixed edge is forced by setting the rest of its row and column to
+    infinity, on the full matrix. Cutting fixed rows and columns out
+    instead is faster and finds assignments of the same cost, but a
+    round has many exactly tied optima, and which of them the solver
+    returns decides which chains Murty's search ever sees: on 300
+    students the cut-out version offered 3-10x fewer chains.
+    """
+    costs = matrix.costs.copy()
+    for s, t in forbidden:
+        costs[matrix.row_of[s], matrix.column_of[t]] = INFEASIBLE
+    for s, t in required:
+        row, column = matrix.row_of[s], matrix.column_of[t]
+        keep = costs[row, column]
+        costs[row, :] = INFEASIBLE
+        costs[:, column] = INFEASIBLE
+        costs[row, column] = keep
 
     try:
         rows, columns = linear_sum_assignment(costs)
@@ -65,9 +62,6 @@ def solve(
         raise NoFeasibleAssignment("hard constraints cannot all be met")
 
     return Assignment(
-        slot_by_student={
-            matrix.student_ids[row]: matrix.slot_ids[column]
-            for row, column in zip(rows, columns)
-        },
+        slot_by_student={matrix.student_ids[r]: matrix.slot_ids[c] for r, c in zip(rows, columns)},
         cost=total,
     )
