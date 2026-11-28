@@ -99,9 +99,11 @@ npm --prefix frontend run dev
 - Three-day proposal deadlines; the warden can withdraw a chain or
   cancel a round, which frees its members.
 - FastAPI backend with student and admin logins, on Postgres
-  (Supabase), with schema migrations in `db/migrations/` (two so far).
+  (Supabase), with schema migrations in `db/migrations/` (four so far).
 - React + TypeScript web UI for students and admins.
-- 154 tests: 148 unit and integration, plus 6 that run against a real
+- Profile check on first sign-in, password change, and password reset
+  by a one-time email link; repeated wrong passwords are rate-limited.
+- 179 tests: 173 unit and integration, plus 6 that run against a real
   PostgreSQL when `TEST_DATABASE_URL` is set (always in CI).
 - Reproducible chain-cap benchmark: `python benchmarks/chain_cap.py`.
 

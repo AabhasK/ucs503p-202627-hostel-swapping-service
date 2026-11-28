@@ -322,7 +322,11 @@ the server and carried in an \texttt{httpOnly}, \texttt{SameSite=Lax}
 cookie that is \texttt{Secure} in production; logout deletes it. Every
 student and warden route checks the role and answers 401 or 403. In
 production the service refuses to start without a database, so it can
-never show its demonstration data to real students.
+never show its demonstration data to real students. After five wrong
+passwords for one account from one address within fifteen minutes,
+further sign-in attempts are refused until the window passes, and a
+forgotten password is reset through a one-time link sent to the
+student's email.
 
 \paragraph{Web interface and deployment.} The React interface has a
 login page, a student page (current room, enrolment, priorities,
@@ -369,7 +373,7 @@ chain offered with each member's reply}
     test client (13); the database layer (14) and round workflow (10)
     are tested with stand-ins; and six tests run against a real
     PostgreSQL, three of which fail on the schema without migration
-    \texttt{0002}. All 154 tests run in continuous integration on Python
+    \texttt{0002}. All 179 tests run in continuous integration on Python
     3.10, 3.11 and 3.12, with a throwaway PostgreSQL.
   \item \textbf{Performance Testing:} a golden test requires a
     100-student round to finish in under ten seconds; the benchmark
@@ -404,7 +408,7 @@ rotation that lifts everyone; ``worse off'' is measured, not assumed.
   \hline
   Run time, 100 students & $< 10$ s & passes \\
   \hline
-  Automated tests in CI & all pass & $154$ of $154$ \\
+  Automated tests in CI & all pass & $179$ of $179$ \\
   \hline
 \end{tabular}
 \caption{Performance Results Summary}
@@ -482,7 +486,7 @@ apart.
     are offered a chain (Objective~3). Refusal, expiry, one live chain
     per student and cancellation are enforced and tested on PostgreSQL
     (Objective~4). A 100-student round passes the ten-second test
-    (Objective~5). The service is deployed with both interfaces, 154
+    (Objective~5). The service is deployed with both interfaces, 179
     tests in CI and documentation (Objective~6).
   \item \textbf{Where did you exceed expectations?} The benchmark became
     fully reproducible: a committed script matches every reach figure
@@ -560,7 +564,7 @@ synthetic cohorts.
   \item Warm-start each Murty sub-problem from its parent's dual
     potentials, needing one $O(n^2)$ augmenting path instead of a full
     solve, towards $O(K n^3)$, with reach measured again.
-  \item Rate-limit login attempts, and notify students by email when a
+  \item Notify students by email when a
     chain that includes them is offered, so fewer proposals expire.
   \item Run rounds for several hostels at once, and allow swaps between
     hostels where the institute permits them.
