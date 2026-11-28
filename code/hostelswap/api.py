@@ -1,14 +1,17 @@
 """Web API for the swap matcher."""
 
 import logging
+import time
 from contextlib import asynccontextmanager
 from pathlib import Path
 from statistics import fmean
 
-from fastapi import Cookie, Depends, FastAPI, HTTPException, Response
-from fastapi.responses import FileResponse, RedirectResponse
+import psycopg
+import psycopg_pool
+from fastapi import Cookie, Depends, FastAPI, HTTPException, Query, Request, Response
+from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from .domain.matrix import build_matrix
 from .domain.cycles import decompose
@@ -25,6 +28,7 @@ from .demo_data import build_pool
 logging.basicConfig(
     level=logging.INFO, format="%(levelname)s:     %(message)s"
 )
+log = logging.getLogger("hostelswap.api")
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
@@ -35,6 +39,18 @@ async def lifespan(_app: FastAPI):
 
 
 app = FastAPI(title="Hostel Swap", lifespan=lifespan)
+
+
+@app.exception_handler(psycopg_pool.PoolTimeout)
+@app.exception_handler(psycopg.OperationalError)
+async def database_unavailable(_request: Request, exc: Exception):
+    """A busy or unreachable database is a 503 the page can explain,
+    not a stack trace."""
+    log.error("database unavailable: %s", exc)
+    return JSONResponse(
+        status_code=503,
+        content={"detail": "The service is busy right now. Please try again in a moment."},
+    )
 
 # The web UI is a built React bundle. `webui/` is checked in, so the
 # server needs no Node toolchain to run; rebuild it with
@@ -152,8 +168,23 @@ def admin_page():
     return page()
 
 
+def staff_or_local_demo(
+    request: Request,
+    session: str | None = Cookie(default=None, alias=auth.COOKIE_NAME),
+) -> CurrentUser | None:
+    """Admin only, except for a local run with no database at all, where
+    the built-in demo cohort is the whole point and there is no data of
+    anyone's to protect."""
+    if not db.dsn() and not db.is_production():
+        return None
+    user = auth.current_user(request, session)
+    if user.role != "admin":
+        raise HTTPException(status_code=403, detail="admin access required")
+    return user
+
+
 @app.get("/api/schema")
-def schema():
+def schema(_user: CurrentUser | None = Depends(staff_or_local_demo)):
     """The live database structure, read from Postgres at request time."""
     connection = db.dsn()
     if not connection:
@@ -161,8 +192,28 @@ def schema():
     return {"connected": True, "tables": db.describe(connection)}
 
 
+DEMO_TTL = 60.0
+_demo_cache: dict[int, tuple[float, dict]] = {}
+
+
 @app.get("/api/demo")
-def demo(k: int = K):
+def demo(
+    k: int = Query(K, ge=1, le=200),
+    _user: CurrentUser | None = Depends(staff_or_local_demo),
+):
+    """The engine run is expensive, so a database-backed result is reused
+    for a minute rather than recomputed per request."""
+    cacheable = bool(db.dsn())
+    hit = _demo_cache.get(k)
+    if cacheable and hit and hit[0] > time.monotonic():
+        return hit[1]
+    result = _run_demo(k)
+    if cacheable:
+        _demo_cache[k] = (time.monotonic() + DEMO_TTL, result)
+    return result
+
+
+def _run_demo(k: int) -> dict:
     pool, source = current_pool()
     matrix = build_matrix(pool)
     names = {s.id: s.name for s in pool.students}
@@ -239,18 +290,40 @@ def _connection() -> str:
 # --------------------------------------------------------------------------
 
 class LoginBody(BaseModel):
-    identifier: str
-    password: str
+    identifier: str = Field(min_length=1, max_length=254)
+    password: str = Field(min_length=1, max_length=128)
+
+
+def _client_key(request: Request, identifier: str) -> str:
+    host = request.client.host if request.client else "?"
+    return f"{identifier.strip().lower()}|{host}"
 
 
 @app.post("/api/auth/login")
-def login(body: LoginBody, response: Response):
+def login(body: LoginBody, request: Request, response: Response):
     connection = _connection()
-    student = db.fetch_student_credentials(connection, body.identifier)
+    key = _client_key(request, body.identifier)
+    wait = auth.login_limiter.retry_after(key)
+    if wait:
+        raise HTTPException(
+            status_code=429,
+            detail=f"Too many failed attempts. Try again in {max(1, wait // 60)} minute(s).",
+            headers={"Retry-After": str(wait)},
+        )
+    student = db.fetch_student_credentials(connection, body.identifier.strip())
     if not student or not student["password_hash"] or not auth.verify_password(
         body.password, student["password_hash"]
     ):
+        auth.login_limiter.record_failure(key)
         raise HTTPException(status_code=401, detail="invalid credentials")
+    auth.login_limiter.reset(key)
+
+    if auth.needs_rehash(student["password_hash"]):
+        # Upgrade old hashes to the current cost while we hold the plaintext.
+        db.set_password(
+            connection, student["id"], auth.hash_password(body.password),
+            bool(student.get("must_change_password")),
+        )
 
     token = auth.new_session_token()
     db.create_session(connection, token, student["id"], auth.session_expiry())
@@ -262,7 +335,10 @@ def login(body: LoginBody, response: Response):
         secure=db.is_production(),
         max_age=int(auth.SESSION_LIFETIME.total_seconds()),
     )
-    return {"role": student["role"], "name": student["name"], "rollNo": student["roll_no"]}
+    return {
+        "role": student["role"], "name": student["name"], "rollNo": student["roll_no"],
+        "mustChangePassword": bool(student.get("must_change_password")),
+    }
 
 
 @app.post("/api/auth/logout")
@@ -284,7 +360,52 @@ def logout(
 
 @app.get("/api/auth/me")
 def me(user: CurrentUser = Depends(auth.current_user)):
-    return {"role": user.role, "name": user.name, "rollNo": user.roll_no}
+    return {
+        "role": user.role, "name": user.name, "rollNo": user.roll_no,
+        "mustChangePassword": user.must_change_password,
+    }
+
+
+class PasswordBody(BaseModel):
+    currentPassword: str = Field(min_length=1, max_length=128)
+    newPassword: str = Field(max_length=128)
+
+
+@app.post("/api/auth/password")
+def change_password(
+    body: PasswordBody,
+    request: Request,
+    session: str | None = Cookie(default=None, alias=auth.COOKIE_NAME),
+    user: CurrentUser = Depends(auth.current_user),
+):
+    """Change your own password. Every other session is signed out."""
+    connection = _connection()
+    key = _client_key(request, f"pw:{user.roll_no}")
+    wait = auth.login_limiter.retry_after(key)
+    if wait:
+        raise HTTPException(
+            status_code=429, detail="Too many failed attempts. Try again later.",
+            headers={"Retry-After": str(wait)},
+        )
+    stored = db.fetch_student_credentials(connection, user.roll_no)
+    if not stored or not stored["password_hash"] or not auth.verify_password(
+        body.currentPassword, stored["password_hash"]
+    ):
+        auth.login_limiter.record_failure(key)
+        raise HTTPException(status_code=403, detail="Your current password is not right.")
+    try:
+        auth.check_new_password(body.newPassword)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if body.newPassword == body.currentPassword:
+        raise HTTPException(status_code=400, detail="Choose a password you have not used.")
+    auth.login_limiter.reset(key)
+    db.set_password(
+        connection, user.id, auth.hash_password(body.newPassword), False, keep_token=session
+    )
+    auth.clear_session_cache()
+    db.record_audit(connection, user.id, "password.change", user.roll_no)
+    return {"ok": True}
 
 
 # --------------------------------------------------------------------------
@@ -492,6 +613,7 @@ def student_offer(round_id: str, body: OfferBody, user: CurrentUser = Depends(re
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except db.AlreadyReserved as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
+    db.record_audit(connection, user.id, "chain.offer", round_id, f"proposal {proposal_id}")
     return {"proposalId": proposal_id}
 
 
@@ -511,11 +633,16 @@ def student_respond(
 ):
     connection = _connection()
     try:
-        return rounds.respond(connection, proposal_id, user.roll_no, body.accept)
+        result = rounds.respond(connection, proposal_id, user.roll_no, body.accept)
     except rounds.InvalidRoundState as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
+    db.record_audit(
+        connection, user.id, "proposal.accept" if body.accept else "proposal.decline",
+        proposal_id,
+    )
+    return result
 
 
 # --------------------------------------------------------------------------
@@ -535,8 +662,13 @@ def admin_hostel_round(hostel_id: str, user: CurrentUser = Depends(require_admin
 
 
 class RoomTypeBody(BaseModel):
-    roomType: str
-    quantity: int
+    roomType: str = Field(min_length=1, max_length=16, pattern=r"^[A-Za-z0-9]+$")
+    quantity: int = Field(ge=0, le=10_000)
+
+
+def _known_hostel(connection: str, hostel_id: str) -> None:
+    if not db.hostel_exists(connection, hostel_id):
+        raise HTTPException(status_code=404, detail="no such hostel")
 
 
 @app.put("/api/admin/hostels/{hostel_id}/room-types")
@@ -544,7 +676,11 @@ def admin_set_room_type(
     hostel_id: str, body: RoomTypeBody, user: CurrentUser = Depends(require_admin)
 ):
     connection = _connection()
+    _known_hostel(connection, hostel_id)
     db.upsert_room_type_quantity(connection, hostel_id, body.roomType, body.quantity)
+    db.record_audit(
+        connection, user.id, "roomtype.set", hostel_id, f"{body.roomType}={body.quantity}"
+    )
     return {"ok": True}
 
 
@@ -561,7 +697,9 @@ class CreateRoundBody(BaseModel):
 @app.post("/api/admin/rounds")
 def admin_create_round(body: CreateRoundBody, user: CurrentUser = Depends(require_admin)):
     connection = _connection()
+    _known_hostel(connection, body.hostelId)
     round_id = db.create_round(connection, body.hostelId)
+    db.record_audit(connection, user.id, "round.create", round_id, body.hostelId)
     return {"roundId": round_id}
 
 
@@ -577,26 +715,32 @@ def _guard(action):
 
 @app.post("/api/admin/rounds/{round_id}/open")
 def admin_open_round(round_id: str, user: CurrentUser = Depends(require_admin)):
-    _guard(lambda: rounds.open_round(_connection(), round_id))
+    connection = _connection()
+    _guard(lambda: rounds.open_round(connection, round_id))
+    db.record_audit(connection, user.id, "round.open", round_id)
     return {"ok": True}
 
 
 @app.post("/api/admin/rounds/{round_id}/cancel")
 def admin_cancel_round(round_id: str, user: CurrentUser = Depends(require_admin)):
-    _guard(lambda: rounds.cancel_round(_connection(), round_id))
+    connection = _connection()
+    _guard(lambda: rounds.cancel_round(connection, round_id))
+    db.record_audit(connection, user.id, "round.cancel", round_id)
     return {"ok": True}
 
 
 @app.post("/api/admin/proposals/{proposal_id}/cancel")
 def admin_cancel_proposal(proposal_id: str, user: CurrentUser = Depends(require_admin)):
-    _guard(lambda: rounds.cancel_proposal(_connection(), proposal_id))
+    connection = _connection()
+    _guard(lambda: rounds.cancel_proposal(connection, proposal_id))
+    db.record_audit(connection, user.id, "proposal.cancel", proposal_id)
     return {"ok": True}
 
 
 @app.post("/api/admin/rounds/{round_id}/lock-and-run")
 def admin_lock_and_run(
     round_id: str,
-    k: int = 50,
+    k: int = Query(50, ge=1, le=200),
     max_chain: int | None = rounds.MAX_CHAIN,
     user: CurrentUser = Depends(require_admin),
 ):
@@ -606,7 +750,10 @@ def admin_lock_and_run(
     missing round."""
     if max_chain is not None and max_chain < 2:
         raise HTTPException(status_code=400, detail="max_chain must be at least 2")
-    return _guard(lambda: rounds.lock_and_run(_connection(), round_id, k, max_chain))
+    connection = _connection()
+    result = _guard(lambda: rounds.lock_and_run(connection, round_id, k, max_chain))
+    db.record_audit(connection, user.id, "round.lock_and_run", round_id, f"k={k} max_chain={max_chain}")
+    return result
 
 
 @app.get("/api/admin/rounds/{round_id}/summary")
@@ -621,3 +768,23 @@ def admin_round_summary(round_id: str, user: CurrentUser = Depends(require_admin
 def admin_round_proposals(round_id: str, user: CurrentUser = Depends(require_admin)):
     connection = _connection()
     return {"proposals": db.fetch_round_proposals(connection, round_id)}
+
+
+class ResetPasswordBody(BaseModel):
+    rollNo: str = Field(min_length=1, max_length=32)
+
+
+@app.post("/api/admin/students/reset-password")
+def admin_reset_password(body: ResetPasswordBody, user: CurrentUser = Depends(require_admin)):
+    """Issue a one-time password for a student who cannot sign in. It works
+    once: the student must choose their own on first login. Share it with
+    them in person or on their institute email, never in a group chat."""
+    connection = _connection()
+    student = db.fetch_student_id_by_roll(connection, body.rollNo.strip())
+    if student is None:
+        raise HTTPException(status_code=404, detail="no student with that roll number")
+    temporary = auth.new_temporary_password()
+    db.set_password(connection, student["id"], auth.hash_password(temporary), True)
+    auth.clear_session_cache()
+    db.record_audit(connection, user.id, "password.reset", student["roll_no"])
+    return {"rollNo": student["roll_no"], "name": student["name"], "temporaryPassword": temporary}

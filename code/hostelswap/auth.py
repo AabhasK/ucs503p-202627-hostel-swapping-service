@@ -18,7 +18,9 @@ from . import db
 
 COOKIE_NAME = "hostelswap_session"
 SESSION_LIFETIME = timedelta(days=7)
-_ITERATIONS = 200_000
+_ITERATIONS = 600_000
+_LEGACY_ITERATIONS = 200_000
+MIN_PASSWORD_LENGTH = 8
 
 # Every authenticated request used to re-read the session row, so one
 # page load paid that round trip six or seven times over. The token is
@@ -36,17 +38,89 @@ def forget_session(token: str | None) -> None:
 
 
 def hash_password(password: str) -> str:
+    """`pbkdf2$<iterations>$<salt>$<digest>`: the cost travels with the hash,
+    so raising it later does not lock out anyone hashed under the old one."""
     salt = secrets.token_hex(16)
     digest = hashlib.pbkdf2_hmac("sha256", password.encode(), bytes.fromhex(salt), _ITERATIONS)
-    return f"{salt}${digest.hex()}"
+    return f"pbkdf2${_ITERATIONS}${salt}${digest.hex()}"
 
 
 def verify_password(password: str, stored: str) -> bool:
-    salt, _, expected = stored.partition("$")
+    if stored.startswith("pbkdf2$"):
+        try:
+            _, iterations, salt, expected = stored.split("$")
+            rounds = int(iterations)
+        except ValueError:
+            return False
+    else:  # legacy `salt$digest`, hashed at the old cost
+        salt, _, expected = stored.partition("$")
+        rounds = _LEGACY_ITERATIONS
     if not salt or not expected:
         return False
-    digest = hashlib.pbkdf2_hmac("sha256", password.encode(), bytes.fromhex(salt), _ITERATIONS)
+    try:
+        digest = hashlib.pbkdf2_hmac("sha256", password.encode(), bytes.fromhex(salt), rounds)
+    except ValueError:
+        return False
     return secrets.compare_digest(digest.hex(), expected)
+
+
+def needs_rehash(stored: str) -> bool:
+    return not stored.startswith(f"pbkdf2${_ITERATIONS}$")
+
+
+def new_temporary_password() -> str:
+    """Readable one-time password: no look-alike characters (0/O, 1/l/I)."""
+    alphabet = "abcdefghjkmnpqrstuvwxyzABCDEFGHJKMNPQRSTUVWXYZ23456789"
+    return "".join(secrets.choice(alphabet) for _ in range(12))
+
+
+def check_new_password(password: str) -> None:
+    if len(password) < MIN_PASSWORD_LENGTH:
+        raise ValueError(f"password must be at least {MIN_PASSWORD_LENGTH} characters")
+    if len(password) > 128:
+        raise ValueError("password must be at most 128 characters")
+
+
+def clear_session_cache() -> None:
+    _session_cache.clear()
+
+
+class LoginLimiter:
+    """Stops password guessing: after `max_failures` wrong attempts for one
+    account-from-one-address inside `window` seconds, further attempts are
+    refused until the oldest failure ages out. In memory and per process,
+    which bounds a single worker; put a proxy limit in front for more."""
+
+    def __init__(self, max_failures: int = 5, window: float = 15 * 60):
+        self.max_failures = max_failures
+        self.window = window
+        self._failures: dict[str, list[float]] = {}
+
+    def _recent(self, key: str) -> list[float]:
+        cutoff = time.monotonic() - self.window
+        recent = [t for t in self._failures.get(key, []) if t > cutoff]
+        if recent:
+            self._failures[key] = recent
+        else:
+            self._failures.pop(key, None)
+        return recent
+
+    def retry_after(self, key: str) -> int:
+        """Seconds to wait, or 0 when an attempt is allowed."""
+        recent = self._recent(key)
+        if len(recent) < self.max_failures:
+            return 0
+        return max(1, int(recent[0] + self.window - time.monotonic()) + 1)
+
+    def record_failure(self, key: str) -> None:
+        self._recent(key)
+        self._failures.setdefault(key, []).append(time.monotonic())
+
+    def reset(self, key: str) -> None:
+        self._failures.pop(key, None)
+
+
+login_limiter = LoginLimiter()
 
 
 @dataclass(frozen=True)
@@ -55,6 +129,7 @@ class CurrentUser:
     roll_no: str
     name: str
     role: str
+    must_change_password: bool = False
 
 
 def new_session_token() -> str:
@@ -90,6 +165,8 @@ def require_role(role: str):
     def dependency(user: CurrentUser = Depends(current_user)) -> CurrentUser:
         if user.role != role:
             raise HTTPException(status_code=403, detail=f"{role} access required")
+        if user.must_change_password:
+            raise HTTPException(status_code=403, detail="password change required")
         return user
 
     return dependency
