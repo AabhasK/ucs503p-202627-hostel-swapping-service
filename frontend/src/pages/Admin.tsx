@@ -11,9 +11,59 @@ import type {
 interface Props {
   me: Me;
   onLogout: () => void;
+  onChangePassword: () => void;
 }
 
-export function Admin({ me, onLogout }: Props) {
+/** Issue a one-time password to a student who cannot sign in. */
+function ResetPassword() {
+  const [rollNo, setRollNo] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const [issued, setIssued] = useState<{ name: string; rollNo: string; temporaryPassword: string } | null>(null);
+
+  async function submit(e: React.FormEvent) {
+    e.preventDefault();
+    setBusy(true);
+    setError("");
+    setIssued(null);
+    try {
+      setIssued(await api.admin.resetPassword(rollNo.trim()));
+      setRollNo("");
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not reset that password.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <Card title="Student can't sign in?">
+      <form onSubmit={submit} className="toolbar">
+        <div className="field">
+          <label htmlFor="reset-roll">Roll number</label>
+          <input id="reset-roll" required value={rollNo} onChange={(e) => setRollNo(e.target.value)} />
+        </div>
+        <button className="btn btn-secondary" type="submit" disabled={busy}>
+          {busy ? "Working…" : "Issue temporary password"}
+        </button>
+      </form>
+      {issued ? (
+        <p style={{ marginBottom: 0 }}>
+          Temporary password for <strong>{issued.name}</strong> ({issued.rollNo}):{" "}
+          <code style={{ fontSize: 16 }}>{issued.temporaryPassword}</code>
+          <br />
+          <span className="muted">
+            Shown once. Give it to them in person or on their institute email. They must
+            choose their own at first sign-in.
+          </span>
+        </p>
+      ) : null}
+      {error ? <p className="err">{error}</p> : null}
+    </Card>
+  );
+}
+
+export function Admin({ me, onLogout, onChangePassword }: Props) {
   const [hostels, setHostels] = useState<Hostel[]>([]);
   const [hostelId, setHostelId] = useState<string>("");
   const [round, setRound] = useState<AdminRound | null>(null);
@@ -114,14 +164,14 @@ export function Admin({ me, onLogout }: Props) {
 
   if (loading) {
     return (
-      <AppShell me={me} width="admin" subtitle="Administration" onLogout={onLogout}>
+      <AppShell me={me} width="admin" subtitle="Administration" onLogout={onLogout} onChangePassword={onChangePassword}>
         <p className="loading">Loading hostels…</p>
       </AppShell>
     );
   }
 
   return (
-    <AppShell me={me} width="admin" subtitle="Administration" onLogout={onLogout}>
+    <AppShell me={me} width="admin" subtitle="Administration" onLogout={onLogout} onChangePassword={onChangePassword}>
       <div className="toolbar">
         <div className="field">
           <label htmlFor="hostel">Hostel</label>
@@ -263,6 +313,8 @@ export function Admin({ me, onLogout }: Props) {
           )}
         </Card>
       </div>
+
+      <ResetPassword />
 
       <Card title="Swap rings offered this round">
         {proposals.length === 0 ? (

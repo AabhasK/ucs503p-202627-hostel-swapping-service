@@ -88,7 +88,12 @@ _pools: dict[str, ConnectionPool] = {}
 def _pool(connection_string: str) -> ConnectionPool:
     pool = _pools.get(connection_string)
     if pool is None:
-        pool = ConnectionPool(connection_string, min_size=1, max_size=5, open=True)
+        # `timeout` makes a saturated pool fail in seconds instead of hanging
+        # a request forever; `check` drops connections the server closed.
+        pool = ConnectionPool(
+            connection_string, min_size=1, max_size=10, open=True,
+            timeout=10, check=ConnectionPool.check_connection,
+        )
         _pools[connection_string] = pool
     return pool
 
@@ -240,7 +245,7 @@ def fetch_student_credentials(connection_string: str, identifier: str) -> dict |
     with _pool(connection_string).connection() as conn, conn.cursor() as cur:
         cur.execute(
             """
-            select id, roll_no, name, role, password_hash
+            select id, roll_no, name, role, password_hash, must_change_password
             from students
             where roll_no = %s or email = %s
             """,
@@ -249,15 +254,17 @@ def fetch_student_credentials(connection_string: str, identifier: str) -> dict |
         row = cur.fetchone()
     if row is None:
         return None
-    sid, roll_no, name, role, password_hash = row
+    sid, roll_no, name, role, password_hash, must_change = row
     return {
-        "id": str(sid), "roll_no": roll_no, "name": name,
-        "role": role, "password_hash": password_hash,
+        "id": str(sid), "roll_no": roll_no, "name": name, "role": role,
+        "password_hash": password_hash, "must_change_password": must_change,
     }
 
 
 def create_session(connection_string: str, token: str, student_id: str, expires_at: datetime) -> None:
     with _pool(connection_string).connection() as conn, conn.cursor() as cur:
+        # Expired rows are dead weight; clear them as each new one arrives.
+        cur.execute("delete from sessions where expires_at < now()")
         cur.execute(
             "insert into sessions (token, student_id, expires_at) values (%s, %s, %s)",
             (token, student_id, expires_at),
@@ -275,7 +282,7 @@ def fetch_session_user(connection_string: str, token: str) -> dict | None:
     with _pool(connection_string).connection() as conn, conn.cursor() as cur:
         cur.execute(
             """
-            select s.id, s.roll_no, s.name, s.role
+            select s.id, s.roll_no, s.name, s.role, s.must_change_password
             from sessions se join students s on s.id = se.student_id
             where se.token = %s and se.expires_at > now()
             """,
@@ -284,8 +291,61 @@ def fetch_session_user(connection_string: str, token: str) -> dict | None:
         row = cur.fetchone()
     if row is None:
         return None
-    sid, roll_no, name, role = row
-    return {"id": str(sid), "roll_no": roll_no, "name": name, "role": role}
+    sid, roll_no, name, role, must_change = row
+    return {
+        "id": str(sid), "roll_no": roll_no, "name": name, "role": role,
+        "must_change_password": must_change,
+    }
+
+
+def set_password(
+    connection_string: str, student_id: str, password_hash: str,
+    must_change: bool, keep_token: str | None = None,
+) -> None:
+    """Store a new password and sign the account out everywhere else."""
+    with _pool(connection_string).connection() as conn, conn.cursor() as cur:
+        cur.execute(
+            "update students set password_hash = %s, must_change_password = %s where id = %s",
+            (password_hash, must_change, student_id),
+        )
+        cur.execute(
+            "delete from sessions where student_id = %s and token is distinct from %s",
+            (student_id, keep_token),
+        )
+        conn.commit()
+
+
+def fetch_student_id_by_roll(connection_string: str, roll_no: str) -> dict | None:
+    with _pool(connection_string).connection() as conn, conn.cursor() as cur:
+        cur.execute("select id, roll_no, name from students where roll_no = %s", (roll_no,))
+        row = cur.fetchone()
+    return {"id": str(row[0]), "roll_no": row[1], "name": row[2]} if row else None
+
+
+def hostel_exists(connection_string: str, hostel_id: str) -> bool:
+    """False for an unknown id and for text that is not a uuid at all."""
+    try:
+        with _pool(connection_string).connection() as conn, conn.cursor() as cur:
+            cur.execute("select 1 from hostels where id = %s", (hostel_id,))
+            return cur.fetchone() is not None
+    except psycopg.errors.InvalidTextRepresentation:
+        return False
+
+
+def record_audit(
+    connection_string: str, actor_id: str | None, action: str,
+    target: str | None = None, detail: str | None = None,
+) -> None:
+    """Best effort: a failed audit write must never undo the action it records."""
+    try:
+        with _pool(connection_string).connection() as conn, conn.cursor() as cur:
+            cur.execute(
+                "insert into audit_log (actor_id, action, target, detail) values (%s, %s, %s, %s)",
+                (actor_id, action, target, detail),
+            )
+            conn.commit()
+    except Exception:  # noqa: BLE001
+        log.exception("could not write audit entry %s", action)
 
 
 # --------------------------------------------------------------------------
@@ -311,10 +371,26 @@ def fetch_student_room(connection_string: str, student_id: str) -> dict | None:
     if row is None:
         return None
     hostel_id, code, name, room_no, floor, direction, washroom, room_type, label = row
+    with _pool(connection_string).connection() as conn, conn.cursor() as cur:
+        cur.execute(
+            """
+            select s.name, s.roll_no
+            from current_allocations me
+            join bed_slots mb on mb.id = me.slot_id
+            join bed_slots ob on ob.room_id = mb.room_id
+            join current_allocations oc on oc.slot_id = ob.id
+            join students s on s.id = oc.student_id
+            where me.student_id = %s and oc.student_id <> %s
+            order by s.name
+            """,
+            (student_id, student_id),
+        )
+        roommates = [{"name": n, "rollNo": r} for n, r in cur.fetchall()]
     return {
         "hostelId": str(hostel_id), "hostel": code, "hostelName": name,
         "room": f"{code}-{room_no}", "floor": floor, "direction": direction,
         "washroomType": washroom, "roomType": room_type, "bed": label,
+        "roommates": roommates,
     }
 
 

@@ -4,6 +4,7 @@ export interface Me {
   role: Role;
   name: string;
   rollNo: string;
+  mustChangePassword?: boolean;
 }
 
 export interface Room {
@@ -16,6 +17,7 @@ export interface Room {
   washroomType: string;
   roomType: string;
   bed: string;
+  roommates: { name: string; rollNo: string }[];
 }
 
 export type RoundStatus =

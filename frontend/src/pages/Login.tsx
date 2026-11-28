@@ -19,6 +19,8 @@ export function Login({ onSignedIn }: { onSignedIn: (me: Me) => void }) {
       setError(
         err instanceof ApiError && err.unauthorized
           ? "That roll number, email or password is not right."
+          : err instanceof ApiError && err.status === 429
+            ? err.message
           : err instanceof Error ? err.message : "Sign-in failed.",
       );
       setBusy(false);
@@ -33,7 +35,7 @@ export function Login({ onSignedIn }: { onSignedIn: (me: Me) => void }) {
     >
       <div className="login-card">
         <h2>Sign in</h2>
-        <p className="lede">Use your institute roll number or email.</p>
+        <p className="lede">Use your institute roll number or email. Forgotten your password? Ask the hostel office for a temporary one.</p>
         <form onSubmit={submit}>
           <div className="field">
             <label htmlFor="identifier">Roll number or email</label>

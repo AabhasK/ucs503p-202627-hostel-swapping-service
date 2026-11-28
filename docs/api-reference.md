@@ -22,8 +22,8 @@ Requires: None.
 
 | Method | Path | Purpose | Body / query |
 |---|---|---|---|
-| `GET` | `/api/schema` | Live database tables and columns, to check the database is reachable and migrated. |  |
-| `GET` | `/api/demo` | Run the engine on the cohort (the database's, or the built-in 30 students without one), Murty budget `k`. | `k`? |
+| `GET` | `/api/schema` | Live database tables and columns, to check the database is reachable and migrated. Admin only (open only for a local run with no database). |  |
+| `GET` | `/api/demo` | Admin only (open only for a local run with no database). Run the engine on the cohort (the database's, or the built-in 30 students without one), Murty budget `k`. | `k`? (1-200) |
 
 ## Authentication
 
