@@ -7,8 +7,8 @@
 
 **Author(s)**:
 
-- Aabhas Khandelwal, CSED, `1024030673`
 - Aakash Chawla, CSED, `1024031097`
+- Aabhas Khandelwal, CSED, `1024030673`
 - Joy Soni, CSED, `1024030674`
 
 Group `3C51`, under Dr. Raghav B. Venkataramaiyer.
@@ -28,21 +28,24 @@ rooms.
 
 ## What it does
 
-Students submit weighted preferences over hostel, floor, direction,
-attached washroom, room type and roommate, marking any of them as hard
-or soft. The service returns up to three swap options, each with a
-match percentage and the list of preferences it does and does not meet.
+Students enrol in a swap round and set weighted preferences over
+floor, side, attached washroom, room type and roommate, marking any of
+them as hard (must have) or soft (nice to have). After the warden runs
+the matching, each student sees up to three swap chains that include
+them, best for them first, with every member's move and match
+percentage.
 
-The three options differ in kind, not just in score:
+A student offers one chain to the others in it. It goes through only if
+every member accepts within three days; one rejection ends it, and an
+unanswered chain expires so nobody stays blocked. The warden can
+withdraw a stuck chain or cancel the whole round.
 
-| Option | Best at |
-|---|---|
-| Best overall match | highest average satisfaction |
-| Fastest to execute | shortest chain, fewest approvals |
-| Best location fit | hostel, floor and direction |
-
-An option is only labelled with one of these if it genuinely beats the
-others on that measure, so sometimes fewer than three are shown.
+| Rule                                         | Value                                  |
+| -------------------------------------------- | -------------------------------------- |
+| Nobody in an offered chain ends up worse off | always                                 |
+| Longest chain offered                        | 8 students (warden can change per run) |
+| Time to reply                                | 3 days                                 |
+| Chains shown per student                     | up to 3                                |
 
 ![A double room](assets/room.png){ width=280 }
 
@@ -52,47 +55,58 @@ The pool is closed: the only rooms available are the ones the
 participants already hold. So a solution is a permutation of students
 over bed slots, and the swap chains are that permutation's cycles.
 
-+ **Hungarian algorithm** (`scipy.optimize.linear_sum_assignment`) over
+- **Hungarian algorithm** (`scipy.optimize.linear_sum_assignment`) over
   a students x slots cost matrix finds the best permutation.
-+ **Murty's algorithm** enumerates the next best ones, which matters
+- **Murty's algorithm** enumerates the next best ones, which matters
   because the optimal assignment often makes somebody worse off and
   gets rejected.
-+ A **feasibility layer** keeps only chains where nobody loses and at
+- A **feasibility layer** keeps only chains where nobody loses and at
   least one student gains.
+
+Why ranking alternatives matters: on the built-in 30-student cohort the
+single best assignment needs a 28-student chain, while one of the 50
+best reaches the same 77% satisfaction with no chain longer than 11.
 
 ## Running it
 
-``` shell
+```shell
 pip install -e "./code[dev]"
 pytest -q
 uvicorn hostelswap.api:app --reload
 ```
 
 Then open <http://127.0.0.1:8000>. Without `DATABASE_URL` the app
-serves a built-in demo cohort, so no database is needed to try it.
+serves a built-in demo cohort, so no database is needed to try it. The
+[tutorial](tutorial.md) walks a full round with a database, and the
+[API reference](api-reference.md) lists every endpoint.
+
+The deployed app is at <https://hostelswap.aakashchawla.space>.
 
 To work on the web UI, run the Vite dev server next to the API. It
 proxies `/api` to port 8000:
 
-``` shell
+```shell
 npm --prefix frontend install
 npm --prefix frontend run dev
 ```
 
 ## Status
 
-+ Matching engine, fairness filter and ranking: done, unit-tested.
-+ Swap rounds: enroll, set priorities, lock, run, offer chains,
+- Matching engine, fairness filter and chain cap: done, unit-tested,
+  with the k-best order checked against brute force.
+- Swap rounds: enrol, set priorities, lock and run, offer chains,
   respond, execute.
-+ FastAPI backend with student and admin logins, on Postgres
-  (Supabase), with schema migrations in `db/migrations/`.
-+ React + TypeScript web UI for students and admins.
-+ 137 tests passing.
+- Three-day proposal deadlines; the warden can withdraw a chain or
+  cancel a round, which frees its members.
+- FastAPI backend with student and admin logins, on Postgres
+  (Supabase), with schema migrations in `db/migrations/` (two so far).
+- React + TypeScript web UI for students and admins.
+- 154 tests: 148 unit and integration, plus 6 that run against a real
+  PostgreSQL when `TEST_DATABASE_URL` is set (always in CI).
+- Reproducible chain-cap benchmark: `python benchmarks/chain_cap.py`.
 
-## Journals
+## Reports
 
-Weekly journals, one folder per member:
-
-+ [Aabhas Khandelwal](journals/1024030673-Aabhas/index.md)
-+ [Aakash Chawla](journals/1024031097-Aakash/w2-schema-enum-mismatch.md)
-+ [Joy Soni](journals/1024030674-Joy/w2-ui-fixes.md)
+- [Project proposal](https://github.com/AakashChawla07/ucs503p-202627-hostel-swapping-service/blob/main/project-proposal/project-report.pdf)
+- [Prototype-stage report](https://github.com/AakashChawla07/ucs503p-202627-hostel-swapping-service/blob/main/project-report-prototype-stage/report-prototype.pdf)
+- [Final report](https://github.com/AakashChawla07/ucs503p-202627-hostel-swapping-service/blob/main/project-report-final/main.pdf)
