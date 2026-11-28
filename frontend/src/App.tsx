@@ -5,6 +5,8 @@ import { Login } from "./pages/Login";
 import { Student } from "./pages/Student";
 import { Admin } from "./pages/Admin";
 import { PasswordModal } from "./modals/PasswordModal";
+import { ProfileModal } from "./modals/ProfileModal";
+import { ResetPassword } from "./pages/ResetPassword";
 import type { Me } from "./types";
 
 type Session = { state: "checking" } | { state: "out" } | { state: "in"; me: Me };
@@ -49,9 +51,17 @@ export function App() {
   const home = me ? (me.role === "admin" ? "/admin" : "/student") : "/login";
 
   const mustChange = !!me?.mustChangePassword;
+  const needsProfile = !!me && me.role === "student" && me.profileCompleted === false;
 
   return (
     <>
+      {me && !mustChange && needsProfile ? (
+        <ProfileModal
+          required
+          onClose={() => undefined}
+          onSaved={(saved) => setSession({ state: "in", me: { ...me, ...saved, profileCompleted: true } })}
+        />
+      ) : null}
       {me && (mustChange || changingPassword) ? (
         <PasswordModal
           required={mustChange}
@@ -63,6 +73,7 @@ export function App() {
         />
       ) : null}
     <Routes>
+      <Route path="/reset-password" element={<ResetPassword />} />
       <Route
         path="/login"
         element={me ? <Navigate to={home} replace /> : <Login onSignedIn={signedIn} />}
@@ -71,7 +82,7 @@ export function App() {
         path="/student"
         element={
           me ? (
-            me.role === "student" ? <Student me={me} onLogout={logout} onChangePassword={() => setChangingPassword(true)} /> : <Navigate to="/admin" replace />
+            me.role === "student" ? <Student key={`${me.mustChangePassword}-${me.profileCompleted}`} me={me} onLogout={logout} onChangePassword={() => setChangingPassword(true)} /> : <Navigate to="/admin" replace />
           ) : (
             <Navigate to="/login" replace />
           )
@@ -81,7 +92,7 @@ export function App() {
         path="/admin"
         element={
           me ? (
-            me.role === "admin" ? <Admin me={me} onLogout={logout} onChangePassword={() => setChangingPassword(true)} /> : <Navigate to="/student" replace />
+            me.role === "admin" ? <Admin key={`${me.mustChangePassword}-${me.profileCompleted}`} me={me} onLogout={logout} onChangePassword={() => setChangingPassword(true)} /> : <Navigate to="/student" replace />
           ) : (
             <Navigate to="/login" replace />
           )

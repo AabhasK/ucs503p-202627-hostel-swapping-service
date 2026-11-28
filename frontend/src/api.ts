@@ -52,6 +52,15 @@ export const api = {
     post<Me>("/api/auth/login", { identifier, password }),
   logout: () => post<{ ok: boolean }>("/api/auth/logout"),
   me: () => request<Me>("/api/auth/me"),
+  profile: () => request<{ name: string; rollNo: string; email: string }>("/api/auth/profile"),
+  saveProfile: (name: string, rollNo: string, email: string) =>
+    put<{ ok: boolean; name: string; rollNo: string; email: string }>(
+      "/api/auth/profile", { name, rollNo, email },
+    ),
+  forgotPassword: (email: string) =>
+    post<{ ok: boolean; message: string }>("/api/auth/forgot-password", { email }),
+  resetPassword: (token: string, newPassword: string) =>
+    post<{ ok: boolean }>("/api/auth/reset-password", { token, newPassword }),
   changePassword: (currentPassword: string, newPassword: string) =>
     post<{ ok: boolean }>("/api/auth/password", { currentPassword, newPassword }),
 
