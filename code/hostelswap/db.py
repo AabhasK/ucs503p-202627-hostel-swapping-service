@@ -245,7 +245,8 @@ def fetch_student_credentials(connection_string: str, identifier: str) -> dict |
     with _pool(connection_string).connection() as conn, conn.cursor() as cur:
         cur.execute(
             """
-            select id, roll_no, name, role, password_hash, must_change_password
+            select id, roll_no, name, role, password_hash, must_change_password,
+                   profile_completed
             from students
             where roll_no = %s or email = %s
             """,
@@ -254,10 +255,11 @@ def fetch_student_credentials(connection_string: str, identifier: str) -> dict |
         row = cur.fetchone()
     if row is None:
         return None
-    sid, roll_no, name, role, password_hash, must_change = row
+    sid, roll_no, name, role, password_hash, must_change, profile_completed = row
     return {
         "id": str(sid), "roll_no": roll_no, "name": name, "role": role,
         "password_hash": password_hash, "must_change_password": must_change,
+        "profile_completed": profile_completed,
     }
 
 
@@ -282,7 +284,8 @@ def fetch_session_user(connection_string: str, token: str) -> dict | None:
     with _pool(connection_string).connection() as conn, conn.cursor() as cur:
         cur.execute(
             """
-            select s.id, s.roll_no, s.name, s.role, s.must_change_password
+            select s.id, s.roll_no, s.name, s.role, s.must_change_password,
+                   s.profile_completed
             from sessions se join students s on s.id = se.student_id
             where se.token = %s and se.expires_at > now()
             """,
@@ -291,11 +294,91 @@ def fetch_session_user(connection_string: str, token: str) -> dict | None:
         row = cur.fetchone()
     if row is None:
         return None
-    sid, roll_no, name, role, must_change = row
+    sid, roll_no, name, role, must_change, profile_completed = row
     return {
         "id": str(sid), "roll_no": roll_no, "name": name, "role": role,
-        "must_change_password": must_change,
+        "must_change_password": must_change, "profile_completed": profile_completed,
     }
+
+
+class ProfileConflict(ValueError):
+    """The roll number or email already belongs to someone else."""
+
+
+def fetch_profile(connection_string: str, student_id: str) -> dict | None:
+    with _pool(connection_string).connection() as conn, conn.cursor() as cur:
+        cur.execute(
+            "select name, roll_no, email, profile_completed from students where id = %s",
+            (student_id,),
+        )
+        row = cur.fetchone()
+    if row is None:
+        return None
+    name, roll_no, email, completed = row
+    return {"name": name, "rollNo": roll_no, "email": email, "completed": completed}
+
+
+def update_profile(
+    connection_string: str, student_id: str, name: str, roll_no: str, email: str
+) -> None:
+    try:
+        with _pool(connection_string).connection() as conn, conn.cursor() as cur:
+            cur.execute(
+                """
+                update students
+                set name = %s, roll_no = %s, email = %s, profile_completed = true
+                where id = %s
+                """,
+                (name, roll_no, email, student_id),
+            )
+            conn.commit()
+    except psycopg.errors.UniqueViolation as exc:
+        field = "roll number" if "roll_no" in str(exc) else "email"
+        raise ProfileConflict(f"That {field} is already registered to another account.") from exc
+
+
+def fetch_student_by_email(connection_string: str, email: str) -> dict | None:
+    with _pool(connection_string).connection() as conn, conn.cursor() as cur:
+        cur.execute(
+            "select id, name, email from students where lower(email) = lower(%s)", (email,)
+        )
+        row = cur.fetchone()
+    return {"id": str(row[0]), "name": row[1], "email": row[2]} if row else None
+
+
+def create_password_reset(
+    connection_string: str, student_id: str, token_hash: str, expires_at: datetime
+) -> None:
+    """One live link per student: a new request voids the previous one."""
+    with _pool(connection_string).connection() as conn, conn.cursor() as cur:
+        cur.execute(
+            "delete from password_resets where student_id = %s and used_at is null",
+            (student_id,),
+        )
+        cur.execute("delete from password_resets where expires_at < now() - interval '1 day'")
+        cur.execute(
+            "insert into password_resets (token_hash, student_id, expires_at) values (%s, %s, %s)",
+            (token_hash, student_id, expires_at),
+        )
+        conn.commit()
+
+
+def consume_password_reset(connection_string: str, token_hash: str) -> str | None:
+    """Spend a link. Returns the student's id, or None if it is unknown,
+    already used or expired. The single UPDATE makes it spendable once even
+    if two requests race."""
+    with _pool(connection_string).connection() as conn, conn.cursor() as cur:
+        cur.execute(
+            """
+            update password_resets set used_at = now()
+            where token_hash = %s and used_at is null and expires_at > now()
+            returning student_id
+            """,
+            (token_hash,),
+        )
+        row = cur.fetchone()
+        conn.commit()
+    return str(row[0]) if row else None
 
 
 def set_password(
